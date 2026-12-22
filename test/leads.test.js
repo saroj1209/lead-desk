@@ -111,3 +111,26 @@ test('GET /api/leads executes a constant number of queries (no N+1)', async () =
     await t.close();
   }
 });
+
+test('manager can only see leads belonging to their own team', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'manager', team: 'sales' });
+
+  const insertLead = t.db.prepare(
+    'INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)',
+  );
+  const salesId = Number(insertLead.run('Sales Lead', 's@mail.example', 'Hi', 'sales').lastInsertRowid);
+  const accountsId = Number(insertLead.run('Accounts Lead', 'a@mail.example', 'Hi', 'accounts').lastInsertRowid);
+
+  const listRes = await t.request('/api/leads', { userId: 1 });
+  assert.equal(listRes.status, 200);
+  assert.deepEqual(
+    listRes.body.map((l) => l.id),
+    [salesId],
+  );
+
+  const detailRes = await t.request(`/api/leads/${accountsId}`, { userId: 1 });
+  assert.equal(detailRes.status, 404);
+
+  await t.close();
+});

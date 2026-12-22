@@ -64,3 +64,20 @@ A classic **N+1 query** problem. With a few hundred leads (e.g. 300), `GET /api/
    - `LEFT JOIN users ON users.id = leads.owner_id` to fetch `owner_name`.
    - `LEFT JOIN (SELECT lead_id, COUNT(*) AS count FROM notes GROUP BY lead_id) note_counts ON note_counts.lead_id = leads.id` with `COALESCE(note_counts.count, 0)` to fetch `notes_count`.
 2. Added a regression test in `test/leads.test.js`: `GET /api/leads executes a constant number of queries (no N+1)` (failed with `102` queries before the fix; passes with `<= 2` queries after it).
+
+
+## Sales manager seeing Accounts team leads
+
+### How we found it
+1. Inspected `leadScope(user)` in `server/lib/access.js` and the lead routes in `server/app.js`.
+2. In `access.js`, the comment specifies that managers should only see leads in their own team, but the code treated `manager` the same as `admin` (`where: '1 = 1'`).
+3. Also checked `GET /api/leads/:id` in `server/app.js` and found it did not apply `leadScope(req.user)` at all, allowing direct access to other teams' leads by ID.
+4. Added a regression test in `test/leads.test.js` (`manager can only see leads belonging to their own team`) and confirmed it failed before the fix.
+
+### Root cause
+`leadScope(user)` granted `where: '1 = 1'` to both `admin` and `manager` roles instead of restricting `manager` to `leads.team = ?`. Additionally, `GET /api/leads/:id` queried by `id` without applying `leadScope`.
+
+### Fix
+1. Updated `leadScope(user)` in `server/lib/access.js` to return `{ where: 'leads.team = ?', params: [user.team] }` for `manager`.
+2. Applied `leadScope(req.user)` in `GET /api/leads/:id` (`server/app.js`) so out-of-scope leads return `404`.
+3. Added regression test `manager can only see leads belonging to their own team` in `test/leads.test.js`.
