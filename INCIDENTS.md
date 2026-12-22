@@ -22,3 +22,45 @@
 2. Added regression tests in `test/digest.test.js`:
    - `digestWindow returns exact IST day bounds even when server TZ is UTC` (runs in a subprocess with `TZ=UTC`; failed before the fix and passes after it).
    - `runDigest includes late-night IST leads (00:00-05:30 IST) and excludes out-of-window leads`.
+
+
+## "Leads today" counter dropping back to zero in production
+
+### How we found it
+1. Checked the production notes in `README.md`, which explain that the API runs on AWS Lambda with multiple concurrent copies and that idle copies are frozen and later shut down.
+2. Inspected `server/app.js` and `web/src/Dashboard.jsx`.
+3. `createApp` kept `leadsToday` and `counterDay` in local in-memory variables (`let leadsToday = 0;`), incremented them in `POST /api/leads`, and returned `leadsToday` directly from `GET /api/stats`.
+4. Reproduced the bug with a test in `test/leads.test.js` that starts two separate `createApp` instances sharing the same database, creates a lead via instance 1, and reads `GET /api/stats` from instance 2. Before the fix, it returned `0` instead of `1`.
+
+### Root cause
+Storing the daily lead counter in process memory works on a developer's laptop where a single long-running Node process serves all requests. In production on AWS Lambda, requests hit different instances or freshly started instances after idle shutdowns, so `GET /api/stats` frequently returned `0` (or an incomplete count from only the leads handled by that single instance). It also failed to reset on day rollover until a new `POST /api/leads` arrived.
+
+### Fix
+1. Removed the in-memory `leadsToday` and `counterDay` state from `server/app.js`.
+2. Updated `GET /api/stats` to query the `leads` table directly for rows created within the current IST day using explicit `+05:30` bounds (matching `digestWindow` in `server/lib/digest.js`):
+   ```js
+   const { start, end } = todayBoundsIST(clock());
+   const { count } = db
+     .prepare('SELECT COUNT(*) AS count FROM leads WHERE created_at >= ? AND created_at <= ?')
+     .get(start.toISOString(), end.toISOString());
+   res.json({ leadsToday: count });
+   ```
+3. Added a regression test in `test/leads.test.js`: `leadsToday persists across separate app instances sharing the same database` (failed with `0 !== 1` before the fix and passes after it).
+
+
+## Leads list taking several seconds to load (N+1 queries)
+
+### How we found it
+1. Checked the production notes in `README.md`, which state the database is a hosted SQLite service where every query is a ~10 ms network round trip.
+2. Inspected `GET /api/leads` in `server/app.js`.
+3. Inside `leads.map(...)`, the handler executed up to two additional SQL queries per lead: one for the owner's name (`SELECT name FROM users WHERE id = ?`) and one for the note count (`SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?`).
+4. Reproduced the issue in `test/leads.test.js` by inserting 50 leads with owners and notes and counting `db.prepare` calls during `GET /api/leads`. Before the fix, it ran **102 queries** for 50 leads.
+
+### Root cause
+A classic **N+1 query** problem. With a few hundred leads (e.g. 300), `GET /api/leads` runs up to ~600+ sequential SQL queries per request. At ~10 ms per network round trip to the hosted SQLite database, that adds up to several seconds of latency.
+
+### Fix
+1. Replaced the per-lead queries in `GET /api/leads` (`server/app.js`) with a single SQL query using:
+   - `LEFT JOIN users ON users.id = leads.owner_id` to fetch `owner_name`.
+   - `LEFT JOIN (SELECT lead_id, COUNT(*) AS count FROM notes GROUP BY lead_id) note_counts ON note_counts.lead_id = leads.id` with `COALESCE(note_counts.count, 0)` to fetch `notes_count`.
+2. Added a regression test in `test/leads.test.js`: `GET /api/leads executes a constant number of queries (no N+1)` (failed with `102` queries before the fix; passes with `<= 2` queries after it).
