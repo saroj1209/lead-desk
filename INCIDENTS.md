@@ -81,3 +81,22 @@ A classic **N+1 query** problem. With a few hundred leads (e.g. 300), `GET /api/
 1. Updated `leadScope(user)` in `server/lib/access.js` to return `{ where: 'leads.team = ?', params: [user.team] }` for `manager`.
 2. Applied `leadScope(req.user)` in `GET /api/leads/:id` (`server/app.js`) so out-of-scope leads return `404`.
 3. Added regression test `manager can only see leads belonging to their own team` in `test/leads.test.js`.
+
+
+## Notes showing up empty after migration 003
+
+### How we found it
+1. Inspected `server/migrations/002_notes.sql` and `server/migrations/003_notes_content.sql`.
+2. In `003_notes_content.sql`, line 3 adds a nullable `content` column (`ALTER TABLE notes ADD COLUMN content TEXT;`) and line 4 runs `UPDATE notes SET content = body WHERE content IS NOT NULL;`.
+3. `GET /api/leads/:id` in `server/app.js` reads `notes.content AS text`, so every pre-existing note came back as `null`.
+4. Reproduced the bug in `test/leads.test.js` by applying `001` and `002`, inserting a note with `body = 'Legacy note text'`, and running `migrate(db)`. Before the fix, `row.content` was `null`.
+
+### Root cause
+`003_notes_content.sql` had an inverted `NULL` check: `WHERE content IS NOT NULL` instead of `WHERE content IS NULL`. Since the newly added `content` column starts as `NULL` for every existing row, the backfill `UPDATE` matched 0 rows. Because `README.md` notes that migrations `001`–`003` have already run in production and must not be edited, the fix must be a new migration.
+
+### Fix
+1. Added `server/migrations/004_backfill_notes_content.sql` (leaving `003_notes_content.sql` untouched):
+   ```sql
+   UPDATE notes SET content = body WHERE content IS NULL;
+   ```
+2. Added regression test `notes created before migration 003 retain their text after migrations run` in `test/leads.test.js` (failed with `null !== 'Legacy note text'` before the fix; passes after it).

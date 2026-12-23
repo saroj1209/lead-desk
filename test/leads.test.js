@@ -1,9 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { openDb, migrate } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { createMailer } from '../server/lib/mailer.js';
 import { startTestServer, addUser } from './helpers.js';
+
+const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'server', 'migrations');
 
 test('health check responds', async () => {
   const t = await startTestServer();
@@ -133,4 +138,27 @@ test('manager can only see leads belonging to their own team', async () => {
   assert.equal(detailRes.status, 404);
 
   await t.close();
+});
+
+test('notes created before migration 003 retain their text after migrations run', async () => {
+  const db = openDb(':memory:');
+  db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+  for (const file of ['001_init.sql', '002_notes.sql']) {
+    db.exec(readFileSync(join(MIGRATIONS_DIR, file), 'utf8'));
+    db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(file, new Date().toISOString());
+  }
+
+  addUser(db, { id: 1, role: 'admin', team: 'sales' });
+  const leadId = Number(
+    db.prepare('INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)').run('A', 'a@mail.example', 'Hi', 'sales').lastInsertRowid,
+  );
+  db.prepare('INSERT INTO notes (lead_id, author_id, body) VALUES (?, ?, ?)').run(leadId, 1, 'Legacy note text');
+
+  // Run remaining migrations (003, and 004 once added).
+  migrate(db);
+
+  const row = db.prepare('SELECT body, content FROM notes WHERE lead_id = ?').get(leadId);
+  assert.equal(row.content, 'Legacy note text');
+
+  db.close();
 });
