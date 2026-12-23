@@ -100,3 +100,22 @@ A classic **N+1 query** problem. With a few hundred leads (e.g. 300), `GET /api/
    UPDATE notes SET content = body WHERE content IS NULL;
    ```
 2. Added regression test `notes created before migration 003 retain their text after migrations run` in `test/leads.test.js` (failed with `null !== 'Legacy note text'` before the fix; passes after it).
+
+
+## Duplicate leads and duplicate thank-you emails on double submit
+
+### How we found it
+1. Checked the production notes in `README.md`, which state mobile users on slow connections often tap Send more than once.
+2. Inspected `POST /api/leads` in `server/app.js`.
+3. Found two issues:
+   - `submission_id` was accepted and stored, but had no uniqueness constraint or deduplication check.
+   - `mailer.send(...)` was called **before** inserting into `leads`, so even with a unique constraint, two concurrent requests with the same `submission_id` would both send a thank-you email before the second insert failed.
+4. Reproduced the bug in `test/leads.test.js` by sending two concurrent `POST /api/leads` requests with the same `submission_id`. Before the fix, both succeeded with `201`, creating 2 leads and 2 emails.
+
+### Root cause
+`POST /api/leads` was not idempotent on `submission_id` and performed the email side effect before persisting the lead.
+
+### Fix
+1. Added `server/migrations/005_unique_submission_id.sql` creating a partial unique index on `leads (submission_id) WHERE submission_id IS NOT NULL`.
+2. Updated `POST /api/leads` in `server/app.js` to insert into `leads` **first**, catch unique-constraint errors on `submission_id` to return `200` with `{ id: existing.id, duplicate: true }` without sending email, and call `mailer.send(...)` only after the insert succeeds.
+3. Added regression test `duplicate submission_id creates only one lead and sends only one thank-you email` in `test/leads.test.js`.

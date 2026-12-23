@@ -162,3 +162,26 @@ test('notes created before migration 003 retain their text after migrations run'
 
   db.close();
 });
+
+test('duplicate submission_id creates only one lead and sends only one thank-you email', async () => {
+  const t = await startTestServer();
+  const payload = {
+    name: 'Double Tapper',
+    email: 'double@mail.example',
+    message: 'Need a quote',
+    team: 'sales',
+    submission_id: 'sub-12345',
+  };
+
+  const [r1, r2] = await Promise.all([
+    t.request('/api/leads', { method: 'POST', body: payload }),
+    t.request('/api/leads', { method: 'POST', body: payload }),
+  ]);
+
+  assert.deepEqual([r1.status, r2.status].sort(), [200, 201]);
+  assert.equal(r1.body.id, r2.body.id);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+  await t.close();
+});
